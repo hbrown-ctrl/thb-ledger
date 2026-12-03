@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>THB Ledger</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0"></script>
+<script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+<style>
+  :root { --ink:#1d2330; --muted:#667085; --line:#e4e7ec; --bg:#f7f8fa; --card:#fff; --brand:#1f3a5f; --ok:#0f7b4f; --warn:#b54708; --bad:#b42318; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:var(--brand); color:#fff; padding:12px 20px; display:flex; align-items:center; gap:16px; }
+  header h1 { font-size:17px; margin:0; font-weight:600; letter-spacing:.2px; }
+  header .who { margin-left:auto; font-size:13px; opacity:.9; }
+  header button { background:transparent; color:#fff; border:1px solid rgba(255,255,255,.5); }
+  nav { display:flex; gap:4px; padding:0 20px; background:#fff; border-bottom:1px solid var(--line); }
+  nav button { border:0; background:none; padding:12px 14px; border-bottom:2px solid transparent; border-radius:0; color:var(--muted); font-weight:500; }
+  nav button.on { color:var(--brand); border-bottom-color:var(--brand); }
+  nav .count { background:var(--warn); color:#fff; border-radius:9px; padding:0 6px; font-size:11px; margin-left:4px; }
+  main { padding:20px; max-width:1280px; margin:0 auto; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .card h2 { font-size:15px; margin:0 0 12px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .grow { flex:1; }
+  button { font:inherit; padding:7px 12px; border-radius:7px; border:1px solid var(--line); background:#fff; cursor:pointer; }
+  button.primary { background:var(--brand); color:#fff; border-color:var(--brand); }
+  button.good { background:var(--ok); color:#fff; border-color:var(--ok); }
+  button.danger { color:var(--bad); border-color:#f3c5c1; }
+  button:disabled { opacity:.5; cursor:default; }
+  input, select, textarea { font:inherit; padding:7px 9px; border:1px solid var(--line); border-radius:7px; background:#fff; }
+  label { font-size:12px; color:var(--muted); display:block; margin-bottom:3px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:8px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:12px; color:var(--muted); font-weight:600; background:#fafbfc; position:sticky; top:0; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .in { color:var(--ok); } .out { color:var(--ink); }
+  .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; background:#eef2f6; color:#344054; }
+  .pill.submitted { background:#fef0c7; color:#93370d; } .pill.approved { background:#d1fadf; color:#05603a; }
+  .pill.rejected, .pill.review { background:#fee4e2; color:#912018; } .pill.paid { background:#e0eaff; color:#2d31a6; }
+  .muted { color:var(--muted); } .small { font-size:12px; }
+  .msg { padding:10px 12px; border-radius:8px; margin-bottom:12px; }
+  .msg.err { background:#fef3f2; color:var(--bad); border:1px solid #fecdca; } .msg.ok { background:#ecfdf3; color:var(--ok); border:1px solid #abefc6; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; }
+  .kpi { background:#fafbfc; border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .kpi b { display:block; font-size:18px; }
+  .signin { max-width:380px; margin:80px auto; }
+  .drawer { background:#fafbfc; border:1px solid var(--line); border-radius:8px; padding:12px; margin-top:8px; }
+  .scroll { max-height:60vh; overflow:auto; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+// ---------------------------------------------------------------- setup
+// The publishable key is designed to be public. Access is controlled by sign in and database rules.
+const SB_URL = "https://xzswvgzxgujiovicpfen.supabase.co";
+const SB_KEY = "sb_publishable_Ru5wD89UVQnuH0f7Sx-RWQ_006uQ22J";
+const sb = supabase.createClient(SB_URL, SB_KEY, { auth: { experimental: { passkey: true } } });
+const S = { tab: "bank", me: null, accounts: [], entities: [], vendors: [], msg: null };
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const money = (c) => (c < 0 ? "-" : "") + "$" + (Math.abs(Number(c)) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const toCents = (v) => Math.round(parseFloat(String(v).replace(/[$,\s]/g, "")) * 100);
+const fmtDate = (d) => d ? new Date(d + "T12:00:00").toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" }) : "";
+const today = () => new Date().toISOString().slice(0, 10);
+const isOwner = () => S.me?.role === "owner";
+const isStaff = () => ["owner", "accountant"].includes(S.me?.role);
+
+function flash(text, kind = "ok") { S.msg = { text, kind }; render(); if (kind === "ok") setTimeout(() => { S.msg = null; render(); }, 4000); }
+async function call(fn, args) {
+  const { data, error } = await sb.rpc(fn, args);
+  if (error) { flash(error.message, "err"); throw error; }
+  return data;
+}
+function acctOptions(filter, sel) {
+  return S.accounts.filter(filter).map((a) => `<option value="${a.number}" ${a.number === sel ? "selected" : ""}>${a.number} ${esc(a.name)}</option>`).join("");
+}
+function entOptions(sel, blank) {
+  return (blank ? `<option value="">${blank}</option>` : "") + S.entities.map((e) => `<option value="${e.code}" ${e.code === sel ? "selected" : ""}>${e.code} ${esc(e.name)}</option>`).join("");
+}
+const codable = (a) => !a.bank_last4;
+
+// ---------------------------------------------------------------- sign in (passkey)
+// Everyday sign in is a passkey (Touch ID, Face ID or a security key). An emailed code is only used the first time,
+// or on a new device, to add a passkey. The database opens the books only to passkey sessions.
+async function boot() {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return renderSignIn();
+  const { data: allowed } = await sb.rpc("am_i_allowed");
+  const [{ data: role }, { data: name }] = await Promise.all([sb.rpc("my_role"), sb.rpc("my_name")]);
+  if (!role) {
+    if (!allowed) { $("#app").innerHTML = `<div class="card signin"><h2>No access yet</h2><p>You signed in as ${esc(session.user.email)}, but this address is not on the ledger's user list. Ask Harry to add you.</p><button onclick="signOut()">Sign out</button></div>`; return; }
+    return renderAddPasskey(session);
+  }
+  S.me = { role, name, email: session.user.email };
+  const [a, e, v] = await Promise.all([
+    sb.from("account").select("*").order("number"),
+    sb.from("entity").select("*").order("code"),
+    sb.from("vendor").select("*").order("name"),
+  ]);
+  S.accounts = a.data || []; S.entities = e.data || []; S.vendors = v.data || [];
+  render();
+}
+function renderSignIn(sent) {
+  const first = sent !== undefined;
+  $("#app").innerHTML = `
+  <div class="card signin">
+    <h2>THB Ledger</h2>
+    ${S.msg ? `<div class="msg ${S.msg.kind}">${esc(S.msg.text)}</div>` : ""}
+    ${!first ? `
+      <p class="muted">Sign in with your passkey.</p>
+      <div class="row" style="margin-top:12px"><button class="primary" onclick="passkeySignIn()">Sign in with passkey</button></div>
+      <p class="small muted" style="margin-top:16px">First time here, or on a new device? <a href="#" onclick="S.msg=null;renderSignIn('');return false">Set up a passkey</a></p>`
+    : `
+      <p class="muted">We'll email you a 6 digit code, then you'll add a passkey to this device.</p>
+      <label>Work email</label><input id="em" type="email" style="width:100%" value="${esc(sent || "")}">
+      ${sent ? `<div style="margin-top:10px"><label>Code from the email</label><input id="code" inputmode="numeric" autocomplete="one-time-code" style="width:100%"></div>` : ""}
+      <div class="row" style="margin-top:12px">
+        ${sent ? `<button class="primary" onclick="verify()">Continue</button>` : `<button class="primary" onclick="sendCode()">Email me a code</button>`}
+        <button onclick="S.msg=null;renderSignIn()">Back</button>
+      </div>`}
+  </div>`;
+}
+async function passkeySignIn() {
+  const { error } = await sb.auth.signInWithPasskey();
+  if (error) { S.msg = { text: error.code === "webauthn_credential_not_found" ? "This device has no ledger passkey yet. Use Set up a passkey." : error.message, kind: "err" }; return renderSignIn(); }
+  S.msg = null; boot();
+}
+async function sendCode() {
+  const email = $("#em").value.trim().toLowerCase();
+  const { error } = await sb.auth.signInWithOtp({ email, options: { shouldCreateUser: true } });
+  S.msg = error ? { text: error.message, kind: "err" } : { text: "Check your email for the code.", kind: "ok" };
+  renderSignIn(error ? "" : email);
+}
+async function verify() {
+  const email = $("#em").value.trim().toLowerCase(), token = $("#code").value.trim();
+  let r = await sb.auth.verifyOtp({ email, token, type: "email" });
+  if (r.error) r = await sb.auth.verifyOtp({ email, token, type: "signup" });
+  if (r.error) { S.msg = { text: r.error.message, kind: "err" }; return renderSignIn(email); }
+  S.msg = null; boot();
+}
+function renderAddPasskey(session, note) {
+  $("#app").innerHTML = `<div class="card signin"><h2>Add a passkey</h2>
+    <p class="muted">The ledger holds bank and payroll data, so it opens only with a passkey. Your device will ask for Touch ID, Face ID or your device passcode. Nothing to install.</p>
+    ${note ? `<div class="msg err">${esc(note)}</div>` : ""}
+    <div class="row" style="margin-top:12px"><button class="primary" onclick="addPasskey()">Add passkey for ${esc(session.user.email)}</button><button onclick="signOut()">Sign out</button></div></div>`;
+}
+async function addPasskey() {
+  const { error } = await sb.auth.registerPasskey();
+  const { data: { session } } = await sb.auth.getSession();
+  if (error && error.code !== "webauthn_credential_exists") return renderAddPasskey(session, error.message);
+  // Sign in again with the new passkey so this session counts as a passkey session.
+  const r = await sb.auth.signInWithPasskey();
+  if (r.error) return renderAddPasskey(session, r.error.message);
+  boot();
+}
+async function signOut() { await sb.auth.signOut(); S.me = null; renderSignIn(); }
+
+// ---------------------------------------------------------------- shell
+const TABS = [["bank", "Bank feed"], ["bills", "Bills"], ["approvals", "Approvals"], ["journals", "Journals"], ["reports", "Reports"], ["close", "Month close"]];
+async function render() {
+  if (!S.me) return;
+  const [q, w] = await Promise.all([
+    sb.from("bank_txn").select("id", { count: "exact", head: true }).in("status", ["new", "review"]).eq("pending", false),
+    sb.from("bill").select("id", { count: "exact", head: true }).eq("status", "submitted"),
+  ]);
+  const counts = { bank: q.count || 0, approvals: w.count || 0 };
+  $("#app").innerHTML = `
+  <header><h1>THB Ledger</h1><span class="small" style="opacity:.8">T.H. Brown Enterprises and related companies</span>
+    <span class="who">${esc(S.me.name)} · ${S.me.role === "owner" ? "Owner" : S.me.role === "accountant" ? "Accountant" : "Viewer"}</span>
+    <button onclick="signOut()">Sign out</button></header>
+  <nav>${TABS.map(([k, t]) => `<button class="${S.tab === k ? "on" : ""}" onclick="go('${k}')">${t}${counts[k] ? `<span class="count">${counts[k]}</span>` : ""}</button>`).join("")}</nav>
+  <main>${S.msg ? `<div class="msg ${S.msg.kind}">${esc(S.msg.text)}</div>` : ""}<div id="view">Loading…</div></main>`;
+  ({ bank: viewBank, bills: viewBills, approvals: viewApprovals, journals: viewJournals, reports: viewReports, close: viewClose })[S.tab]();
+}
+function go(t) { S.tab = t; S.msg = null; S.open = null; render(); }
+
+// ---------------------------------------------------------------- bank feed
+async function viewBank() {
+  const [links, feeds, txns, bills] = await Promise.all([
+    sb.from("bank_link").select("*").order("id"),
+    sb.from("bank_feed_account").select("*").order("mask"),
+    sb.from("v_bank_queue").select("*").in("status", ["new", "review"]).order("posted_date").limit(500),
+    sb.from("v_bills").select("*").eq("status", "approved"),
+  ]);
+  S.queue = txns.data || []; S.payable = bills.data || [];
+  const unmapped = (feeds.data || []).filter((f) => !f.ledger_account);
+  const ready = S.queue.filter((t) => !t.pending);
+  $("#view").innerHTML = `
+  <div class="card"><div class="row"><h2 class="grow" style="margin:0">Bank connections</h2>
+    ${isStaff() ? `<button onclick="syncNow()">Pull bank activity now</button>` : ""}
+    ${isOwner() ? `<button class="primary" onclick="linkBank()">Link a bank</button>` : ""}</div>
+    ${(links.data || []).length ? `<table style="margin-top:10px"><tr><th>Bank</th><th>Status</th><th>Last pulled</th><th></th></tr>
+      ${(links.data || []).map((l) => `<tr><td>${esc(l.institution || "Bank")}</td>
+        <td><span class="pill ${l.status === "active" ? "approved" : "review"}">${l.status === "active" ? "Connected" : l.status === "needs_relink" ? "Needs sign in again" : esc(l.status)}</span>
+        ${l.last_error ? `<div class="small muted">${esc(l.last_error)}</div>` : ""}</td>
+        <td>${l.last_sync_at ? new Date(l.last_sync_at).toLocaleString("en-US") : "Not yet"}</td>
+        <td>${isOwner() && l.status === "needs_relink" ? `<button onclick="linkBank('${l.plaid_item_id}')">Reconnect</button>` : ""}</td></tr>`).join("")}</table>`
+      : `<p class="muted">No banks linked yet. ${isOwner() ? "Use Link a bank to connect Chase, PNC and U.S. Bank." : "Harry links each bank."}</p>`}
+    ${isOwner() ? `<p class="small muted" style="margin-top:8px">Linking uses Plaid to read transactions from the companies' own business accounts. See the <a href="https://claude.ai/artifact/Dr5DTyMZefi1oTWUt5nk6K#privacy" target="_blank" rel="noopener">THB Ledger privacy policy</a> and <a href="https://plaid.com/legal/#end-user-privacy-policy" target="_blank" rel="noopener">Plaid's end user privacy policy</a>.</p>` : ""}
+    ${unmapped.length ? `<div class="drawer"><b>Accounts to match to the books</b>
+      ${unmapped.map((f) => `<div class="row" style="margin-top:8px"><span class="grow">${esc(f.name)} ...${esc(f.mask)}</span>
+        ${isOwner() ? `<select id="map_${f.plaid_account_id}"><option value="">Pick the bank account</option>${acctOptions((a) => a.bank_last4)}</select>
+        <input type="date" id="start_${f.plaid_account_id}" value="${today()}" title="First day to bring in">
+        <button onclick="mapAcct('${f.plaid_account_id}')">Save</button>` : `<span class="muted small">Harry matches this</span>`}</div>`).join("")}</div>` : ""}
+  </div>
+  <div class="card"><h2>Bank lines to code <span class="muted small">(${ready.length} ready${S.queue.length - ready.length ? `, ${S.queue.length - ready.length} still pending at the bank` : ""})</span></h2>
+    <div class="scroll"><table>
+      <tr><th>Date</th><th>Account</th><th>Description</th><th class="num">Amount</th><th>Suggested</th><th></th></tr>
+      ${S.queue.map((t) => `<tr>
+        <td>${fmtDate(t.posted_date)}</td><td>${esc(t.entity || "")} ...${esc(t.mask)}</td>
+        <td>${esc(t.name)}${t.status === "review" ? `<div><span class="pill review">Review</span> <span class="small">${esc(t.note)}</span></div>` : ""}</td>
+        <td class="num ${t.amount_cents > 0 ? "in" : "out"}">${money(t.amount_cents)}</td>
+        <td class="small muted">${t.suggestion ? esc(t.suggestion.account + " " + (t.suggestion.reason || "")) : ""}</td>
+        <td>${t.pending ? `<span class="muted small">Pending</span>` : isStaff() ? `<button onclick="openCode(${t.id})">Code</button>` : ""}</td></tr>
+        ${S.open === t.id ? `<tr><td colspan="6">${codeForm(t)}</td></tr>` : ""}`).join("") || `<tr><td colspan="6" class="muted">Nothing waiting. Nice.</td></tr>`}
+    </table></div></div>`;
+}
+function codeForm(t) {
+  const sug = t.suggestion || {};
+  const bills = S.payable.filter((b) => t.amount_cents < 0 && b.amount_cents === -t.amount_cents);
+  const others = S.queue.filter((o) => o.id !== t.id && !o.pending && o.amount_cents === -t.amount_cents);
+  return `<div class="drawer">
+    <div class="row"><b class="grow">${t.amount_cents > 0 ? "Money in" : "Money out"} ${money(Math.abs(t.amount_cents))}</b>
+      <select id="kind" onchange="S.kind=this.value; viewBank()">
+        <option value="lines" ${S.kind !== "bill" && S.kind !== "transfer" ? "selected" : ""}>Code to accounts</option>
+        <option value="bill" ${S.kind === "bill" ? "selected" : ""} ${bills.length ? "" : "disabled"}>Pays an approved bill (${bills.length})</option>
+        <option value="transfer" ${S.kind === "transfer" ? "selected" : ""} ${others.length ? "" : "disabled"}>Transfer between our accounts (${others.length})</option>
+      </select></div>
+    ${S.kind === "bill" ? `<div style="margin-top:8px"><select id="billpick">${bills.map((b) => `<option value="${b.id}">${esc(b.vendor_name)} bill ${esc(b.bill_number)}, ${b.entity}, due ${fmtDate(b.due_date)}</option>`).join("")}</select></div>`
+    : S.kind === "transfer" ? `<div style="margin-top:8px"><select id="otherpick">${others.map((o) => `<option value="${o.id}">${fmtDate(o.posted_date)} ${esc(o.entity)} ...${esc(o.mask)} ${esc(o.name)}</option>`).join("")}</select>
+        <div class="small muted">If the two accounts belong to different companies, the between companies lines are added for you.</div></div>`
+    : `<table id="codelines" style="margin-top:8px"><tr><th>Company</th><th>Account</th><th class="num">Amount</th><th>Program</th><th>Vehicle</th><th>Memo</th></tr>
+        ${codeLine(t, sug.account, Math.abs(t.amount_cents), sug.entity)}${codeLine(t)}${codeLine(t)}</table>
+        <div class="small muted">Leave extra rows blank. If a company other than ${esc(t.entity)} owns part of this, pick it and the between companies lines are added for you. Use 8900 or 4990 only when the purpose is unknown.</div>`}
+    <div class="row" style="margin-top:10px"><input id="note" class="grow" placeholder="Note (optional)">
+      <button class="primary" onclick="postCode(${t.id})">Post</button>
+      <button onclick="leaveOut(${t.id})">Leave out</button><button onclick="S.open=null; viewBank()">Cancel</button></div></div>`;
+}
+function codeLine(t, acct, cents, ent) {
+  return `<tr class="cl"><td><select class="c_ent">${entOptions(ent || t.entity)}</select></td>
+    <td><select class="c_acct"><option value=""></option>${acctOptions(codable, acct)}</select></td>
+    <td class="num"><input class="c_amt" style="width:110px;text-align:right" value="${cents ? (cents / 100).toFixed(2) : ""}"></td>
+    <td><input class="c_prog" style="width:110px"></td><td><input class="c_veh" style="width:90px"></td><td><input class="c_memo"></td></tr>`;
+}
+function openCode(id) { S.open = S.open === id ? null : id; S.kind = "lines"; viewBank(); }
+async function postCode(id) {
+  const kind = $("#kind").value, note = $("#note").value;
+  let p = { kind, note };
+  if (kind === "bill") p.bill_id = +$("#billpick").value;
+  else if (kind === "transfer") p.other_txn_id = +$("#otherpick").value;
+  else p.lines = [...document.querySelectorAll("#codelines .cl")].map((r) => ({
+      entity: $(".c_ent", r).value, account: $(".c_acct", r).value, amount_cents: toCents($(".c_amt", r).value || "0"),
+      program: $(".c_prog", r).value || null, vehicle: $(".c_veh", r).value || null, memo: $(".c_memo", r).value || null,
+    })).filter((l) => l.account && l.amount_cents > 0);
+  await call("code_bank_txn", { tid: id, p });
+  S.open = null; flash("Posted.");
+}
+async function leaveOut(id) {
+  const reason = prompt("Why is this line left out of the books? For example: already posted from the download.");
+  if (!reason) return;
+  await call("exclude_bank_txn", { tid: id, reason }); S.open = null; flash("Left out, with your reason saved.");
+}
+async function mapAcct(pid) {
+  const ledger = $("#map_" + pid).value, start = $("#start_" + pid).value;
+  if (!ledger) return flash("Pick the bank account first.", "err");
+  await call("map_feed_account", { pid, ledger, start }); flash("Matched.");
+}
+async function fn(body) {
+  const { data, error } = await sb.functions.invoke("plaid", { body });
+  if (error) { let m = error.message; try { m = (await error.context.json()).error || m; } catch (_) {} flash(m, "err"); throw error; }
+  return data;
+}
+async function syncNow() { const r = await fn({ action: "sync" }); flash("Bank activity pulled."); return r; }
+async function linkBank(relinkItem) {
+  const { link_token } = await fn(relinkItem ? { action: "link_token", relink_item_id: relinkItem } : { action: "link_token" });
+  const h = Plaid.create({
+    token: link_token,
+    onSuccess: async (public_token, meta) => {
+      if (relinkItem) { await syncNow(); return; }
+      const r = await fn({ action: "exchange", public_token, institution: meta.institution?.name });
+      flash(`Linked ${meta.institution?.name || "the bank"}: ${r.accounts} accounts. Check the account matches below.`);
+    },
+    onExit: (err) => { if (err) flash(err.display_message || err.error_message || "Linking stopped.", "err"); },
+  });
+  h.open();
+}
+
+// ---------------------------------------------------------------- bills
+async function viewBills() {
+  const { data } = await sb.from("v_bills").select("*").order("entered_at", { ascending: false }).limit(300);
+  S.bills = data || [];
+  const sum = (st) => S.bills.filter((b) => st.includes(b.status)).reduce((t, b) => t + Number(b.amount_cents), 0);
+  $("#view").innerHTML = `
+  <div class="grid" style="margin-bottom:16px">
+    <div class="kpi"><span class="muted small">Drafts and returned</span><b>${money(sum(["draft", "rejected"]))}</b></div>
+    <div class="kpi"><span class="muted small">Waiting for Harry</span><b>${money(sum(["submitted"]))}</b></div>
+    <div class="kpi"><span class="muted small">Approved, not yet paid</span><b>${money(sum(["approved"]))}</b></div>
+    <div class="kpi"><span class="muted small">Past due</span><b>${money(S.bills.filter((b) => b.days_past_due > 0).reduce((t, b) => t + Number(b.amount_cents), 0))}</b></div>
+  </div>
+  <div class="card"><div class="row"><h2 class="grow" style="margin:0">Bills</h2>${isStaff() ? `<button class="primary" onclick="editBill()">New bill</button>` : ""}</div>
+    <div id="billform"></div>
+    <table style="margin-top:10px"><tr><th>Company</th><th>Vendor</th><th>Bill</th><th>Date</th><th>Due</th><th class="num">Amount</th><th>Status</th><th></th></tr>
+    ${S.bills.map((b) => `<tr><td>${b.entity}</td><td>${esc(b.vendor_name)}</td><td>${esc(b.bill_number)}</td><td>${fmtDate(b.bill_date)}</td>
+      <td>${fmtDate(b.due_date)}${b.days_past_due > 0 ? ` <span class="pill review">${b.days_past_due} days late</span>` : ""}</td>
+      <td class="num">${money(b.amount_cents)}</td><td><span class="pill ${b.status}">${statusWord(b.status)}</span></td>
+      <td>${isStaff() && ["draft", "rejected"].includes(b.status) ? `<button onclick="editBill(${b.id})">Open</button>` : `<button onclick="showBill(${b.id})">View</button>`}</td></tr>`).join("") || `<tr><td colspan="8" class="muted">No bills yet.</td></tr>`}
+    </table></div>`;
+}
+const statusWord = (s) => ({ draft: "Draft", submitted: "Waiting for Harry", approved: "Approved", rejected: "Returned", paid: "Paid", void: "Void" }[s] || s);
+async function editBill(id) {
+  let b = { entity: "SCH", bill_date: today(), lines: [{}] };
+  if (id) {
+    b = S.bills.find((x) => x.id === id);
+    const { data } = await sb.from("bill_line").select("*").eq("bill_id", id).order("id"); b.lines = data;
+    const ev = await sb.from("bill_event").select("*").eq("bill_id", id).order("at", { ascending: false }).limit(1);
+    b.lastEvent = ev.data?.[0];
+  }
+  S.editing = b;
+  $("#billform").innerHTML = `<div class="drawer">
+    ${b.status === "rejected" && b.lastEvent ? `<div class="msg err">Returned by ${esc(b.lastEvent.who)}: ${esc(b.lastEvent.note)}</div>` : ""}
+    <div class="grid">
+      <div><label>Company</label><select id="b_ent">${entOptions(b.entity)}</select></div>
+      <div><label>Vendor</label><select id="b_vendor" onchange="vendorPicked()"><option value=""></option>${S.vendors.map((v) => `<option value="${v.id}" ${v.id === b.vendor_id ? "selected" : ""}>${esc(v.name)}</option>`).join("")}<option value="new">Add a new vendor…</option></select></div>
+      <div><label>Bill or invoice number</label><input id="b_num" value="${esc(b.bill_number || "")}"></div>
+      <div><label>Bill date</label><input type="date" id="b_date" value="${b.bill_date || today()}"></div>
+      <div><label>Due date (blank uses vendor terms)</label><input type="date" id="b_due" value="${b.due_date || ""}"></div>
+      <div><label>Copy of the bill (PDF or photo)</label><input type="file" id="b_file" accept=".pdf,image/*">${b.attachment_path ? `<div class="small muted">On file</div>` : ""}</div>
+    </div>
+    <div style="margin-top:8px"><label>Memo</label><input id="b_memo" style="width:100%" value="${esc(b.memo || "")}"></div>
+    <table id="b_lines" style="margin-top:10px"><tr><th>Account</th><th class="num">Amount</th><th>Program</th><th>Location</th><th>Vehicle</th><th>Memo</th></tr>
+      ${(b.lines.length ? b.lines : [{}]).concat([{}, {}]).map(billLine).join("")}</table>
+    <div class="row" style="margin-top:10px"><span class="grow muted small">Harry approves every bill. Approval puts it on the books as owed. Payment is matched later from the bank feed.</span>
+      <button onclick="saveBill(false)">Save draft</button><button class="primary" onclick="saveBill(true)">Send to Harry for approval</button>
+      <button onclick="$('#billform').innerHTML=''">Cancel</button></div></div>`;
+}
+function billLine(l) {
+  return `<tr class="bl"><td><select class="l_acct"><option value=""></option>${acctOptions((a) => codable(a) && !["2000", "1300", "2300"].includes(a.number), l.account)}</select></td>
+    <td class="num"><input class="l_amt" style="width:110px;text-align:right" value="${l.amount_cents ? (l.amount_cents / 100).toFixed(2) : ""}"></td>
+    <td><input class="l_prog" style="width:110px" value="${esc(l.program || "")}"></td><td><input class="l_loc" style="width:110px" value="${esc(l.location || "")}"></td>
+    <td><input class="l_veh" style="width:90px" value="${esc(l.vehicle || "")}"></td><td><input class="l_memo" value="${esc(l.memo || "")}"></td></tr>`;
+}
+async function vendorPicked() {
+  const sel = $("#b_vendor");
+  if (sel.value === "new") {
+    const name = prompt("Vendor name, as it appears on their bills");
+    if (!name) { sel.value = ""; return; }
+    const terms = parseInt(prompt("Payment terms in days", "30") || "30", 10);
+    const id = await call("save_vendor", { p: { name, terms_days: terms, default_entity: $("#b_ent").value } });
+    const { data } = await sb.from("vendor").select("*").order("name"); S.vendors = data || [];
+    sel.innerHTML = `<option value=""></option>${S.vendors.map((v) => `<option value="${v.id}" ${v.id === id ? "selected" : ""}>${esc(v.name)}</option>`).join("")}<option value="new">Add a new vendor…</option>`;
+  } else {
+    const v = S.vendors.find((x) => x.id === +sel.value);
+    if (v?.default_account) { const first = $("#b_lines .l_acct"); if (first && !first.value) first.value = v.default_account; }
+  }
+}
+async function saveBill(submit) {
+  const b = S.editing;
+  let path = b.attachment_path || null;
+  const f = $("#b_file").files[0];
+  if (f) {
+    path = `${$("#b_ent").value}/${Date.now()}_${f.name.replace(/[^\w.\-]/g, "_")}`;
+    const up = await sb.storage.from("bills").upload(path, f);
+    if (up.error) return flash(up.error.message, "err");
+  }
+  const lines = [...document.querySelectorAll("#b_lines .bl")].map((r) => ({
+    account: $(".l_acct", r).value, amount_cents: toCents($(".l_amt", r).value || "0"),
+    program: $(".l_prog", r).value || null, location: $(".l_loc", r).value || null, vehicle: $(".l_veh", r).value || null, memo: $(".l_memo", r).value || null,
+  })).filter((l) => l.account && l.amount_cents > 0);
+  const p = { id: b.id || null, entity: $("#b_ent").value, vendor_id: +$("#b_vendor").value, bill_number: $("#b_num").value,
+    bill_date: $("#b_date").value, due_date: $("#b_due").value || null, memo: $("#b_memo").value || null, attachment_path: path, lines };
+  const id = await call("save_bill", { p });
+  if (submit) await call("submit_bill", { bid: id });
+  flash(submit ? "Sent to Harry for approval." : "Draft saved.");
+}
+async function billDetail(id) {
+  const b = (S.bills || []).find((x) => x.id === id) || (await sb.from("v_bills").select("*").eq("id", id).single()).data;
+  const [l, ev] = await Promise.all([sb.from("bill_line").select("*").eq("bill_id", id).order("id"), sb.from("bill_event").select("*").eq("bill_id", id).order("at")]);
+  let link = "";
+  if (b.attachment_path) { const s = await sb.storage.from("bills").createSignedUrl(b.attachment_path, 600); if (s.data) link = `<a href="${s.data.signedUrl}" target="_blank" rel="noopener">Open the bill copy</a>`; }
+  return `<div class="drawer"><div class="row"><b class="grow">${esc(b.vendor_name)} bill ${esc(b.bill_number)} for ${b.entity}, ${money(b.amount_cents)}</b>${link}</div>
+    <div class="small muted">Dated ${fmtDate(b.bill_date)}, due ${fmtDate(b.due_date)}. Entered by ${esc(b.entered_by)}.${b.memo ? " " + esc(b.memo) : ""}</div>
+    <table style="margin-top:8px"><tr><th>Account</th><th class="num">Amount</th><th>Program</th><th>Location</th><th>Vehicle</th><th>Memo</th></tr>
+      ${(l.data || []).map((x) => `<tr><td>${x.account} ${esc(S.accounts.find((a) => a.number === x.account)?.name)}</td><td class="num">${money(x.amount_cents)}</td><td>${esc(x.program)}</td><td>${esc(x.location)}</td><td>${esc(x.vehicle)}</td><td>${esc(x.memo)}</td></tr>`).join("")}</table>
+    <div class="small muted" style="margin-top:8px">${(ev.data || []).map((e) => `${new Date(e.at).toLocaleString("en-US")}: ${esc(e.who)} ${esc(e.action)}${e.note ? " (" + esc(e.note) + ")" : ""}`).join("<br>")}</div></div>`;
+}
+async function showBill(id) { $("#billform").innerHTML = await billDetail(id); }
+
+// ---------------------------------------------------------------- approvals
+async function viewApprovals() {
+  const { data } = await sb.from("v_bills").select("*").eq("status", "submitted").order("due_date");
+  S.bills = data || [];
+  const parts = await Promise.all(S.bills.map((b) => billDetail(b.id)));
+  $("#view").innerHTML = `<div class="card"><h2>Bills waiting for approval</h2>
+    ${!isOwner() ? `<p class="muted">Only Harry approves bills. These are waiting on him.</p>` : ""}
+    ${S.bills.map((b, i) => `${parts[i]}${isOwner() ? `<div class="row" style="margin:6px 0 18px"><span class="grow"></span>
+      <button class="danger" onclick="returnBill(${b.id})">Return to Marites</button><button class="good" onclick="approve(${b.id})">Approve ${money(b.amount_cents)}</button></div>` : ""}`).join("")
+      || `<p class="muted">Nothing waiting.</p>`}</div>`;
+}
+async function approve(id) { await call("approve_bill", { bid: id, note: null }); flash("Approved and put on the books as owed."); }
+async function returnBill(id) {
+  const reason = prompt("What needs to change before you approve it?");
+  if (!reason) return; await call("reject_bill", { bid: id, reason }); flash("Returned with your note.");
+}
+
+// ---------------------------------------------------------------- journals
+async function viewJournals() {
+  const { data } = await sb.from("journal").select("id,date,source,memo,created_by,line(entity,account,debit,credit,ic_entity)").order("id", { ascending: false }).limit(60);
+  $("#view").innerHTML = `
+  ${isStaff() ? `<div class="card"><h2>Manual journal</h2>
+    <div class="row"><div><label>Date</label><input type="date" id="j_date" value="${today()}"></div>
+      <div class="grow"><label>Memo (why this entry is needed)</label><input id="j_memo" style="width:100%"></div>
+      <div><label>Type</label><select id="j_src"><option value="manual">Manual</option><option value="adjustment">Adjustment</option></select></div></div>
+    <table id="j_lines" style="margin-top:10px"><tr><th>Company</th><th>Account</th><th>Other company</th><th class="num">Debit</th><th class="num">Credit</th><th>Memo</th></tr>
+      ${[0, 1, 2, 3].map(() => `<tr class="jl"><td><select class="j_ent">${entOptions("SCH")}</select></td><td><select class="j_acct"><option value=""></option>${acctOptions(() => true)}</select></td>
+        <td><select class="j_ic">${entOptions("", " ")}</select></td><td class="num"><input class="j_dr" style="width:110px;text-align:right"></td>
+        <td class="num"><input class="j_cr" style="width:110px;text-align:right"></td><td><input class="j_m"></td></tr>`).join("")}</table>
+    <div class="row" style="margin-top:10px"><span class="grow small muted">Each company's lines must balance on their own. Posted entries cannot be edited; fix mistakes with a new entry.</span>
+      <button class="primary" onclick="postJournal()">Post</button></div></div>` : ""}
+  <div class="card"><h2>Recent entries</h2><div class="scroll"><table><tr><th>#</th><th>Date</th><th>Source</th><th>Memo</th><th>Lines</th><th>By</th></tr>
+    ${(data || []).map((j) => `<tr><td>${j.id}</td><td>${fmtDate(j.date)}</td><td>${esc(j.source)}</td><td>${esc(j.memo)}</td>
+      <td class="small">${j.line.map((l) => `${l.entity} ${l.account}${l.ic_entity ? "/" + l.ic_entity : ""} ${l.debit ? "Dr " + money(l.debit) : "Cr " + money(l.credit)}`).join("<br>")}</td><td class="small">${esc(j.created_by)}</td></tr>`).join("")}
+  </table></div></div>`;
+}
+async function postJournal() {
+  const lines = [...document.querySelectorAll("#j_lines .jl")].map((r) => ({
+    entity: $(".j_ent", r).value, account: $(".j_acct", r).value, ic_entity: $(".j_ic", r).value || null,
+    debit: $(".j_dr", r).value ? toCents($(".j_dr", r).value) : 0, credit: $(".j_cr", r).value ? toCents($(".j_cr", r).value) : 0, memo: $(".j_m", r).value || null,
+  })).filter((l) => l.account && (l.debit || l.credit));
+  const memo = $("#j_memo").value.trim();
+  if (!memo) return flash("Add a memo that explains the entry.", "err");
+  const id = await call("post_journal", { p: { date: $("#j_date").value, memo, source: $("#j_src").value, lines } });
+  flash(`Posted as entry ${id}.`);
+}
+
+// ---------------------------------------------------------------- reports
+async function viewReports() {
+  const ent = S.repEnt || "";
+  let q = sb.from("v_trial_balance").select("*").order("account");
+  if (ent) q = q.eq("entity", ent);
+  const { data } = await q;
+  const rows = {};
+  (data || []).forEach((r) => { const k = r.account; rows[k] = rows[k] || { ...r, debit: 0, credit: 0, balance: 0 }; rows[k].debit += +r.debit; rows[k].credit += +r.credit; rows[k].balance += +r.balance; });
+  const list = Object.values(rows).sort((a, b) => a.account.localeCompare(b.account));
+  const tot = (t) => list.filter((r) => r.type === t).reduce((s, r) => s + r.balance, 0);
+  const rev = -tot("revenue"), exp = tot("expense");
+  $("#view").innerHTML = `
+  <div class="card"><div class="row"><h2 class="grow" style="margin:0">Trial balance, all dates</h2>
+    <select onchange="S.repEnt=this.value; viewReports()">${entOptions(ent, "All companies (before eliminations)")}</select></div>
+    <div class="grid" style="margin:12px 0">
+      <div class="kpi"><span class="muted small">Revenue</span><b>${money(rev)}</b></div>
+      <div class="kpi"><span class="muted small">Expenses</span><b>${money(exp)}</b></div>
+      <div class="kpi"><span class="muted small">Net</span><b>${money(rev - exp)}</b></div>
+      <div class="kpi"><span class="muted small">Needs support</span><b>${money(list.filter((r) => ["4990", "8900", "5150"].includes(r.account)).reduce((s, r) => s + Math.abs(r.balance), 0))}</b></div>
+    </div>
+    <div class="scroll"><table><tr><th>Account</th><th>Name</th><th class="num">Debits</th><th class="num">Credits</th><th class="num">Balance</th></tr>
+      ${list.map((r) => `<tr><td>${r.account}</td><td>${esc(r.account_name)}</td><td class="num">${money(r.debit)}</td><td class="num">${money(r.credit)}</td><td class="num">${money(r.balance)}</td></tr>`).join("")}
+      <tr><th></th><th>Totals</th><th class="num">${money(list.reduce((s, r) => s + r.debit, 0))}</th><th class="num">${money(list.reduce((s, r) => s + r.credit, 0))}</th><th class="num">${money(list.reduce((s, r) => s + r.balance, 0))}</th></tr>
+    </table></div>
+    <p class="small muted">The combined management and tax views, with between companies eliminations and North's 50% share, are still produced by the weekly workbook.</p></div>`;
+}
+
+// ---------------------------------------------------------------- month close
+async function viewClose() {
+  const m = S.closeMonth || new Date(Date.now() - 20 * 864e5).toISOString().slice(0, 7);
+  const [{ data: c }, { data: periods }, { data: chain }] = await Promise.all([
+    sb.rpc("close_checks", { m }), sb.from("period").select("*").order("month", { ascending: false }), sb.rpc("verify_chain")]);
+  const p = (periods || []).find((x) => x.month === m);
+  $("#view").innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Month close</h2>
+      <input type="month" value="${m}" onchange="S.closeMonth=this.value; viewClose()"></div>
+    <div class="grid" style="margin:12px 0">
+      <div class="kpi"><span class="muted small">Status</span><b>${p?.status === "closed" ? "Closed" : "Open"}</b>${p?.closed_by ? `<span class="small muted">by ${esc(p.closed_by)}</span>` : ""}</div>
+      <div class="kpi"><span class="muted small">Lines needing support</span><b>${c?.suspense_lines ?? 0}</b><span class="small muted">${money(c?.suspense_amount_cents || 0)}</span></div>
+      <div class="kpi"><span class="muted small">Bank lines to code</span><b>${c?.bank_lines_to_code ?? 0}</b></div>
+      <div class="kpi"><span class="muted small">Bills waiting approval</span><b>${c?.bills_waiting_approval ?? 0}</b></div>
+    </div>
+    <h2>Between companies, not yet matched</h2>
+    <table><tr><th>Pair</th><th class="num">Off by</th></tr>${(c?.unmatched_intercompany || []).map((u) => `<tr><td>${esc(u.pair)}</td><td class="num">${money(u.off_cents)}</td></tr>`).join("") || `<tr><td colspan="2" class="muted">All matched.</td></tr>`}</table>
+    <p class="small ${chain?.ok ? "muted" : ""}" style="margin-top:12px">${chain?.ok ? "Audit trail check: " : "<b>Audit trail problem:</b> "}${esc(chain?.message)}</p>
+    ${isOwner() ? `<div class="row" style="margin-top:12px">${p?.status === "closed"
+      ? `<button onclick="reopen('${m}')">Reopen ${m}</button>`
+      : `<input id="cnote" class="grow" placeholder="Close note, for example: Reviewed with Marites on Month Day, Year"><button class="primary" onclick="closeM('${m}')">Close ${m}</button>`}</div>`
+      : `<p class="muted small">Harry closes each month after Marites verifies it.</p>`}</div>`;
+}
+async function closeM(m) { await call("close_month", { m, note: $("#cnote").value, allow_suspense: false }); flash(`${m} closed.`); }
+async function reopen(m) { const reason = prompt("Why does this month need to reopen?"); if (!reason) return; await call("reopen_month", { m, reason }); flash(`${m} reopened.`); }
+
+sb.auth.onAuthStateChange((ev) => { if (ev === "SIGNED_OUT") renderSignIn(); });
+boot();
+</script>
+</body>
+</html>
