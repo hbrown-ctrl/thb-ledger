@@ -102,30 +102,37 @@ async function boot() {
   S.accounts = a.data || []; S.entities = e.data || []; S.vendors = v.data || [];
   render();
 }
+const hasPasskeyHere = () => { try { return localStorage.getItem("thb_passkey") === "1"; } catch { return false; } };
+const markPasskeyHere = () => { try { localStorage.setItem("thb_passkey", "1"); } catch {} };
 function renderSignIn(sent) {
-  const first = sent !== undefined;
+  // First visit on this device: setup is the main path. After a passkey is added here: one click sign in.
+  const setup = sent !== undefined || !hasPasskeyHere();
+  const s = sent || "";
   $("#app").innerHTML = `
   <div class="card signin">
     <h2>THB Ledger</h2>
     ${S.msg ? `<div class="msg ${S.msg.kind}">${esc(S.msg.text)}</div>` : ""}
-    ${!first ? `
-      <p class="muted">Sign in with your passkey.</p>
+    ${!setup ? `
+      <p class="muted">Sign in with your passkey (Touch ID, Face ID or your device passcode).</p>
       <div class="row" style="margin-top:12px"><button class="primary" onclick="passkeySignIn()">Sign in with passkey</button></div>
-      <p class="small muted" style="margin-top:16px">First time here, or on a new device? <a href="#" onclick="S.msg=null;renderSignIn('');return false">Set up a passkey</a></p>`
+      <p class="small muted" style="margin-top:16px">New device? <a href="#" onclick="S.msg=null;renderSignIn('');return false">Set up a passkey</a></p>`
     : `
-      <p class="muted">We'll email you a 6 digit code, then you'll add a passkey to this device.</p>
-      <label>Work email</label><input id="em" type="email" style="width:100%" value="${esc(sent || "")}">
-      ${sent ? `<div style="margin-top:10px"><label>Code from the email</label><input id="code" inputmode="numeric" autocomplete="one-time-code" style="width:100%"></div>` : ""}
+      <p class="muted"><b>Set up your passkey.</b> We'll email you a 6 digit code, then your device saves a passkey with Touch ID. You only do this once per device.</p>
+      <label>Work email</label><input id="em" type="email" style="width:100%" value="${esc(s)}">
+      ${s ? `<div style="margin-top:10px"><label>Code from the email</label><input id="code" inputmode="numeric" autocomplete="one-time-code" style="width:100%"></div>` : ""}
       <div class="row" style="margin-top:12px">
-        ${sent ? `<button class="primary" onclick="verify()">Continue</button>` : `<button class="primary" onclick="sendCode()">Email me a code</button>`}
-        <button onclick="S.msg=null;renderSignIn()">Back</button>
-      </div>`}
+        ${s ? `<button class="primary" onclick="verify()">Continue</button><button onclick="S.msg=null;renderSignIn('')">Start over</button>` : `<button class="primary" onclick="sendCode()">Email me a code</button>`}
+      </div>
+      <p class="small muted" style="margin-top:16px">Already set up a passkey on this device? <a href="#" onclick="S.msg=null;passkeySignIn();return false">Sign in with passkey</a></p>`}
   </div>`;
 }
 async function passkeySignIn() {
   const { error } = await sb.auth.signInWithPasskey();
-  if (error) { S.msg = { text: error.code === "webauthn_credential_not_found" ? "This device has no ledger passkey yet. Use Set up a passkey." : error.message, kind: "err" }; return renderSignIn(); }
-  S.msg = null; boot();
+  if (error) {
+    S.msg = { text: "No ledger passkey was used. If this device doesn't have one yet, set it up here first.", kind: "err" };
+    return renderSignIn("");
+  }
+  markPasskeyHere(); S.msg = null; boot();
 }
 async function sendCode() {
   const email = $("#em").value.trim().toLowerCase();
@@ -153,7 +160,7 @@ async function addPasskey() {
   // Sign in again with the new passkey so this session counts as a passkey session.
   const r = await sb.auth.signInWithPasskey();
   if (r.error) return renderAddPasskey(session, r.error.message);
-  boot();
+  markPasskeyHere(); boot();
 }
 async function signOut() { await sb.auth.signOut(); S.me = null; renderSignIn(); }
 
